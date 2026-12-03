@@ -12,7 +12,7 @@ from fastapi import FastAPI, HTTPException, Path, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import db
+from . import confirmation, db
 from .reporting import TrackNotFound, build_month_report
 from .rights import RightsValidationError, validate_set
 from .timeutil import TimeParseError, parse_utc_second, utc_second_to_iso
@@ -28,10 +28,12 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="电台版权月结 API",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "按 UTC 月份核算每首曲目中各权利人的实播秒数。"
         "播出号幂等补报，同号异文退回；权利表整份更换，校验失败沿用旧表。"
+        "核销批次按月+曲目冻结带行号应报明细，回执分次确认、原样重送只计一次、"
+        "越界/错行/同号异文整份退回，重启后可继续核销。"
     ),
     lifespan=lifespan,
 )
@@ -53,6 +55,28 @@ class AiringCreate(BaseModel):
     track_id: int
     start: str
     end: str
+
+
+class BatchCreate(BaseModel):
+    """建核销批次：按 UTC 月份 + 曲目；行明细由月结规则快照生成。"""
+
+    model_config = ConfigDict(extra="forbid")
+    month: str = Field(min_length=1, max_length=7, description="UTC 月份 YYYY-MM")
+    track_id: int = Field(ge=1)
+
+
+class ReceiptCreate(BaseModel):
+    """核销回执：receipt_id 为批内幂等键；lines 为本次增量确认的行与正整数秒。"""
+
+    model_config = ConfigDict(extra="forbid")
+    receipt_id: str = Field(min_length=1, max_length=120)
+    lines: list[dict[str, Any]] = Field(min_length=1)
+
+
+class ReceiptSubmit(ReceiptCreate):
+    """顶层回执入口：批次号放在请求体里（与嵌套 /batches/{id}/receipts 等价）。"""
+
+    batch_id: int = Field(ge=1)
 
 
 def _get_conn() -> sqlite3.Connection:
@@ -302,3 +326,173 @@ def monthly_report(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
     finally:
         conn.close()
+
+
+# --------------------------------------------------------------------------- #
+# 核销批次：建批（快照）、批次查询、回执分次确认
+#
+# 主路径使用 /batches；同时挂载 /confirmation-batches 别名，便于不同调用方寻址。
+# --------------------------------------------------------------------------- #
+
+
+@app.post("/batches", status_code=201)
+@app.post("/confirmation-batches", status_code=201)
+def create_confirmation_batch(payload: BatchCreate) -> JSONResponse:
+    """按 UTC 月份 + 曲目建批，沿用月结规则生成带行号的应报明细快照。
+
+    同一 (track_id, month) 重复建批返回既有批次（HTTP 200, result=existing），
+    不会覆盖或重算原批次。
+    """
+    conn = _get_conn()
+    try:
+        try:
+            snapshot = confirmation.build_batch_snapshot(
+                conn, payload.month, payload.track_id
+            )
+        except TimeParseError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except TrackNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        try:
+            with db.write_txn(conn):
+                body, created = confirmation.persist_batch(conn, snapshot)
+        except sqlite3.IntegrityError as exc:  # 理论上被事务内预检覆盖，双保险
+            raise HTTPException(
+                status_code=409,
+                detail=f"该曲目 {payload.track_id} 的 {payload.month} 批次已存在",
+            ) from exc
+
+        body["result"] = "created" if created else "existing"
+        return JSONResponse(status_code=201 if created else 200, content=body)
+    finally:
+        conn.close()
+
+
+@app.get("/batches")
+@app.get("/confirmation-batches")
+def list_confirmation_batches(
+    month: str | None = Query(None, description="可选：按 UTC 月份 YYYY-MM 过滤"),
+    track_id: int | None = Query(None, ge=1, description="可选：按曲目过滤"),
+) -> list[dict[str, Any]]:
+    conn = _get_conn()
+    try:
+        try:
+            return confirmation.list_batches(conn, month=month, track_id=track_id)
+        except TimeParseError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        conn.close()
+
+
+@app.get("/batches/{batch_id}")
+@app.get("/confirmation-batches/{batch_id}")
+def get_confirmation_batch(batch_id: int = Path(ge=1)) -> dict[str, Any]:
+    """批次详情：带行号明细（含每行应报/已确认/待补）、权利人汇总与回执记录。"""
+    conn = _get_conn()
+    try:
+        with db.read_snapshot(conn):
+            try:
+                return confirmation.fetch_batch_detail(conn, batch_id)
+            except confirmation.BatchNotFound as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+    finally:
+        conn.close()
+
+
+@app.get("/batches/{batch_id}/receipts")
+@app.get("/confirmation-batches/{batch_id}/receipts")
+def list_batch_receipts(batch_id: int = Path(ge=1)) -> dict[str, Any]:
+    conn = _get_conn()
+    try:
+        try:
+            return confirmation.get_receipts(conn, batch_id)
+        except confirmation.BatchNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+    finally:
+        conn.close()
+
+
+@app.get("/batches/{batch_id}/lines")
+@app.get("/confirmation-batches/{batch_id}/lines")
+def get_batch_lines(batch_id: int = Path(ge=1)) -> dict[str, Any]:
+    """只返回批次的带行号应报明细行。"""
+    conn = _get_conn()
+    try:
+        with db.read_snapshot(conn):
+            try:
+                detail = confirmation.fetch_batch_detail(conn, batch_id)
+            except confirmation.BatchNotFound as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"batch_id": batch_id, "lines": detail["lines"]}
+    finally:
+        conn.close()
+
+
+@app.get("/batches/{batch_id}/summary")
+@app.get("/confirmation-batches/{batch_id}/summary")
+def get_batch_summary(batch_id: int = Path(ge=1)) -> dict[str, Any]:
+    """只返回批次按权利人的应报/已确认/待补汇总与批次总额。"""
+    conn = _get_conn()
+    try:
+        with db.read_snapshot(conn):
+            try:
+                detail = confirmation.fetch_batch_detail(conn, batch_id)
+            except confirmation.BatchNotFound as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "batch_id": detail["batch_id"],
+            "batch_no": detail["batch_no"],
+            "month": detail["month"],
+            "status": detail["status"],
+            "fully_confirmed": detail["fully_confirmed"],
+            "totals": detail["totals"],
+            "holders": detail["holders"],
+        }
+    finally:
+        conn.close()
+
+
+def _submit_receipt(batch_id: int, receipt_id_raw: str, lines: list[dict[str, Any]]) -> JSONResponse:
+    """回执核销的共用入口：开连接、写事务、把领域异常映射为 HTTP 响应。"""
+    receipt_id = receipt_id_raw.strip()
+    if not receipt_id:
+        raise HTTPException(status_code=422, detail="receipt_id 不能为空白")
+
+    conn = _get_conn()
+    try:
+        try:
+            with db.write_txn(conn):
+                body, http_status = confirmation.receive_receipt(
+                    conn, batch_id, receipt_id, lines
+                )
+        except confirmation.BatchNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except confirmation.ReceiptRejected as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        return JSONResponse(status_code=http_status, content=body)
+    finally:
+        conn.close()
+
+
+@app.post("/batches/{batch_id}/receipts")
+@app.post("/confirmation-batches/{batch_id}/receipts")
+def submit_batch_receipt(
+    payload: ReceiptCreate,
+    batch_id: int = Path(ge=1),
+) -> JSONResponse:
+    """提交一张核销回执（嵌套路径，批次号在 URL）。
+
+    - 201 accepted：回执已原子核销；
+    - 200 duplicate_ignored：receipt_id 与内容和既有回执完全一致，重送只计一次；
+    - 409 receipt_id_conflict：同回执号内容有变；
+    - 422：字段非法、行号不属于本批、或累计确认超过本行应报秒数；
+      以上退回均整份不生效，原确认量保留。
+    """
+    return _submit_receipt(batch_id, payload.receipt_id, payload.lines)
+
+
+@app.post("/receipts", status_code=201)
+def submit_receipt_top_level(payload: ReceiptSubmit) -> JSONResponse:
+    """顶层回执入口，与 ``POST /batches/{batch_id}/receipts`` 完全等价。"""
+    return _submit_receipt(payload.batch_id, payload.receipt_id, payload.lines)

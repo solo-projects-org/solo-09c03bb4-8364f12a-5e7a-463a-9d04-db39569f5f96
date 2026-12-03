@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import Any
@@ -124,6 +125,81 @@ def _segments_for_airing(
     return result
 
 
+@dataclass(frozen=True)
+class AllocatedSegment:
+    """一个月内可见分段及其分摊结果；deferred=True 时 allocation 为空、整段暂缓。"""
+
+    airing_id: int
+    airing_no: str
+    airing_start_s: int
+    airing_end_s: int
+    start_s: int
+    end_s: int
+    length: int
+    share_total: int
+    active: list[RightsInterval]
+    allocation: dict[str, int]
+    unclaimed: int
+    deferred: bool
+
+
+def iter_allocated_segments(
+    airings: list[sqlite3.Row],
+    intervals: list[RightsInterval],
+    month_start_s: int,
+    month_end_s: int,
+) -> Iterator[AllocatedSegment]:
+    """按“月界 + 权利有效期端点”切段并逐段完成精确分摊。
+
+    月结报表与核销批次共用本生成器，保证批次明细与月结规则完全一致。
+    """
+    for airing in airings:
+        airing_start_s = int(airing["start_s"])
+        airing_end_s = int(airing["end_s"])
+        for left, right, active in _segments_for_airing(
+            airing_start_s,
+            airing_end_s,
+            month_start_s,
+            month_end_s,
+            intervals,
+        ):
+            length = right - left
+            share_total = sum(item.share_bps for item in active)
+            if share_total > BPS_DENOMINATOR:
+                # 超份额时段整段暂缓，不做任何分摊。
+                yield AllocatedSegment(
+                    airing_id=int(airing["id"]),
+                    airing_no=airing["airing_no"],
+                    airing_start_s=airing_start_s,
+                    airing_end_s=airing_end_s,
+                    start_s=left,
+                    end_s=right,
+                    length=length,
+                    share_total=share_total,
+                    active=active,
+                    allocation={},
+                    unclaimed=0,
+                    deferred=True,
+                )
+                continue
+
+            allocation, unclaimed = allocate_segment(length, active)
+            yield AllocatedSegment(
+                airing_id=int(airing["id"]),
+                airing_no=airing["airing_no"],
+                airing_start_s=airing_start_s,
+                airing_end_s=airing_end_s,
+                start_s=left,
+                end_s=right,
+                length=length,
+                share_total=share_total,
+                active=active,
+                allocation=allocation,
+                unclaimed=unclaimed,
+                deferred=False,
+            )
+
+
 def compute_track_report(
     track_id: int,
     track_name: str,
@@ -143,52 +219,42 @@ def compute_track_report(
         holder_seconds={name: 0 for name in holder_names},
     )
 
-    for airing in airings:
-        airing_start_s = int(airing["start_s"])
-        airing_end_s = int(airing["end_s"])
-        for left, right, active in _segments_for_airing(
-            airing_start_s,
-            airing_end_s,
-            month_start_s,
-            month_end_s,
-            intervals,
-        ):
-            length = right - left
-            share_total = sum(item.share_bps for item in active)
-            base_segment = {
-                "airing_no": airing["airing_no"],
-                "airing_start": utc_second_to_iso(airing_start_s),
-                "airing_end": utc_second_to_iso(airing_end_s),
-                "start": utc_second_to_iso(left),
-                "end": utc_second_to_iso(right),
-                "seconds": length,
-                "share_bps_total": share_total,
-            }
+    for segment in iter_allocated_segments(
+        airings, intervals, month_start_s, month_end_s
+    ):
+        base_segment = {
+            "airing_no": segment.airing_no,
+            "airing_start": utc_second_to_iso(segment.airing_start_s),
+            "airing_end": utc_second_to_iso(segment.airing_end_s),
+            "start": utc_second_to_iso(segment.start_s),
+            "end": utc_second_to_iso(segment.end_s),
+            "seconds": segment.length,
+            "share_bps_total": segment.share_total,
+        }
 
-            if share_total > BPS_DENOMINATOR:
-                # 超份额时段整段暂缓，不做任何分摊。
-                accumulator.deferred_seconds += length
-                accumulator.deferred_segments.append(
-                    {**base_segment, "reason": "over_10000_bps"}
-                )
-                continue
+        if segment.deferred:
+            # 超份额时段整段暂缓，不做任何分摊。
+            accumulator.deferred_seconds += segment.length
+            accumulator.deferred_segments.append(
+                {**base_segment, "reason": "over_10000_bps"}
+            )
+            continue
 
-            allocation, unclaimed = allocate_segment(length, active)
-            for holder, seconds in allocation.items():
-                accumulator.holder_seconds[holder] = (
-                    accumulator.holder_seconds.get(holder, 0) + seconds
-                )
-            if unclaimed > 0:
-                accumulator.unclaimed_seconds += unclaimed
-                accumulator.unclaimed_segments.append(
-                    {
-                        **base_segment,
-                        "unclaimed_seconds": unclaimed,
-                        "reason": "no_effective_rights"
-                        if share_total == 0
-                        else "under_10000_bps",
-                    }
-                )
+        for holder, seconds in segment.allocation.items():
+            accumulator.holder_seconds[holder] = (
+                accumulator.holder_seconds.get(holder, 0) + seconds
+            )
+        if segment.unclaimed > 0:
+            accumulator.unclaimed_seconds += segment.unclaimed
+            accumulator.unclaimed_segments.append(
+                {
+                    **base_segment,
+                    "unclaimed_seconds": segment.unclaimed,
+                    "reason": "no_effective_rights"
+                    if segment.share_total == 0
+                    else "under_10000_bps",
+                }
+            )
 
     return accumulator
 
@@ -259,7 +325,7 @@ def build_month_report(
             rights_version, intervals = _fetch_rights(conn, int(track["id"]))
             airings = conn.execute(
                 """
-                SELECT airing_no, track_id, start_s, end_s
+                SELECT id, airing_no, track_id, start_s, end_s
                 FROM airings
                 WHERE track_id = ? AND start_s < ? AND end_s > ?
                 ORDER BY start_s, id

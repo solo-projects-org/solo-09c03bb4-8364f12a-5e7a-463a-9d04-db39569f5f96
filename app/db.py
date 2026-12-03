@@ -53,6 +53,77 @@ CREATE TABLE IF NOT EXISTS rights_entries (
 
 CREATE INDEX IF NOT EXISTS idx_rights_entries_set
     ON rights_entries (set_id, holder, valid_from_s);
+
+-- 核销批次：按 UTC 月份 + 曲目建立，生成时把月结分摊结果冻结为带行号的应报明细。
+-- 之后补录播出或更换权利表都不影响本批次明细，核销只认生成时快照。
+CREATE TABLE IF NOT EXISTS confirmation_batches (
+    id                   INTEGER PRIMARY KEY,
+    batch_no             TEXT    NOT NULL UNIQUE,
+    track_id             INTEGER NOT NULL REFERENCES tracks(id),
+    month                TEXT    NOT NULL,
+    month_start_s        INTEGER NOT NULL,
+    month_end_s          INTEGER NOT NULL,
+    rights_version       INTEGER,
+    status               TEXT    NOT NULL DEFAULT 'open'
+                         CHECK (status IN ('open', 'completed')),
+    line_count           INTEGER NOT NULL DEFAULT 0,
+    due_total_s          INTEGER NOT NULL DEFAULT 0 CHECK (due_total_s >= 0),
+    confirmed_total_s    INTEGER NOT NULL DEFAULT 0 CHECK (confirmed_total_s >= 0),
+    unclaimed_total_s    INTEGER NOT NULL DEFAULT 0,
+    deferred_total_s     INTEGER NOT NULL DEFAULT 0,
+    created_at_s         INTEGER NOT NULL,
+    generated_at_s       INTEGER NOT NULL,
+    UNIQUE (track_id, month)
+);
+
+CREATE INDEX IF NOT EXISTS idx_batches_month_track
+    ON confirmation_batches (month, track_id);
+
+-- 批次行：一行 = 一个播出分段内某权利人的应报秒数（月结精确分摊结果）。
+CREATE TABLE IF NOT EXISTS batch_lines (
+    id                INTEGER PRIMARY KEY,
+    batch_id          INTEGER NOT NULL REFERENCES confirmation_batches(id) ON DELETE CASCADE,
+    line_no           INTEGER NOT NULL,
+    airing_id         INTEGER,
+    airing_no         TEXT    NOT NULL,
+    airing_start_s    INTEGER NOT NULL,
+    airing_end_s      INTEGER NOT NULL,
+    segment_start_s   INTEGER NOT NULL,
+    segment_end_s     INTEGER NOT NULL,
+    holder            TEXT    NOT NULL,
+    rights_entry_id   INTEGER,
+    share_bps         INTEGER NOT NULL,
+    due_seconds       INTEGER NOT NULL CHECK (due_seconds > 0),
+    confirmed_seconds INTEGER NOT NULL DEFAULT 0 CHECK (confirmed_seconds >= 0),
+    UNIQUE (batch_id, line_no)
+);
+
+CREATE INDEX IF NOT EXISTS idx_batch_lines_batch_holder
+    ON batch_lines (batch_id, holder);
+
+-- 回执：客户端带 receipt_id；同一批次内 receipt_id 是幂等键。
+CREATE TABLE IF NOT EXISTS confirmation_receipts (
+    id            INTEGER PRIMARY KEY,
+    batch_id      INTEGER NOT NULL REFERENCES confirmation_batches(id) ON DELETE CASCADE,
+    receipt_id    TEXT    NOT NULL,
+    status        TEXT    NOT NULL DEFAULT 'accepted'
+                  CHECK (status IN ('accepted', 'duplicate_ignored')),
+    item_count    INTEGER NOT NULL DEFAULT 0 CHECK (item_count > 0),
+    total_seconds INTEGER NOT NULL DEFAULT 0 CHECK (total_seconds > 0),
+    created_at_s  INTEGER NOT NULL,
+    UNIQUE (batch_id, receipt_id)
+);
+
+CREATE TABLE IF NOT EXISTS confirmation_receipt_items (
+    id          INTEGER PRIMARY KEY,
+    receipt_pk  INTEGER NOT NULL REFERENCES confirmation_receipts(id) ON DELETE CASCADE,
+    line_no     INTEGER NOT NULL,
+    seconds     INTEGER NOT NULL CHECK (seconds > 0),
+    UNIQUE (receipt_pk, line_no)
+);
+
+CREATE INDEX IF NOT EXISTS idx_receipt_items_line
+    ON confirmation_receipt_items (line_no);
 """
 
 
